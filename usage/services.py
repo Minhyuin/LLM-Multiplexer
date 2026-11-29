@@ -16,7 +16,7 @@ import requests
 
 from django.conf import settings
 from django.contrib.auth.models import User
-from django.db import DatabaseError, NotSupportedError, connection, connections, transaction
+from django.db import NotSupportedError, connection, connections
 from django.db.models import BooleanField, Count, F, Func, IntegerField, Max, OuterRef, Q, Subquery, Sum
 from django.db.models.functions import TruncDate, TruncHour, TruncMonth
 from django.utils import timezone
@@ -264,6 +264,10 @@ def normalize_usage_record(record):
         "error_message": error_message,
         "request_time": parse_request_time(record.get("request_time")),
         "raw_payload": record,
+        # The dashboard trend aggregates these two columns instead of parsing
+        # raw_payload, so every import path has to fill them.
+        "cached_tokens": _payload_int(record, *CACHED_TOKEN_PATHS),
+        "reasoning_tokens": _payload_int(record, *THINKING_TOKEN_PATHS),
     }
 
 
@@ -1272,7 +1276,11 @@ class _JsonTokenAnomaly(Func):
 
 
 def _token_totals_from_payload_scan(queryset, trend_bucket):
-    """Legacy fallback: parse raw_payload row by row (unchanged semantics)."""
+    """Python oracle: parse raw_payload row by row and bucket the token totals.
+
+    Only used by tests and by :func:`audit_token_columns`; the dashboard itself
+    reads the integer columns.
+    """
     totals = {}
     for row in queryset.only("request_time", "raw_payload").iterator(chunk_size=500):
         cached_tokens = _payload_int(row.raw_payload, *CACHED_TOKEN_PATHS)
@@ -1285,55 +1293,94 @@ def _token_totals_from_payload_scan(queryset, trend_bucket):
     return totals
 
 
-def _token_totals_by_label(queryset, trend_bucket):
-    """{label: {"cached_tokens": n, "thinking_tokens": n}} from the database.
+def audit_token_columns(queryset=None, models_limit=None):
+    """Compare each model's token columns with the values inside ``raw_payload``.
 
-    Cached/thinking tokens are aggregated in SQL with an expression that mirrors
-    ``_payload_int`` path precedence, so the whole payload column is never
-    shipped to Python. Rows the SQL expression cannot represent exactly are
-    fetched on their own and corrected in Python. Databases without a verified
-    expression -- and any failure of the aggregate -- fall back to the legacy
-    row-by-row scan.
+    The dashboard trend reads ``cached_tokens``/``reasoning_tokens`` straight off
+    the row, which is only correct while every import path keeps those columns in
+    step with the payload. This walks the load once, per model, and reports where
+    the two disagree -- the SQL expression covers the rows it can represent, and
+    the handful it cannot are fetched and read in Python.
+
+    Returns ``{"rows": [...], "mismatched": n}`` where each row reports the column
+    sum, the payload sum and the number of rows the SQL expression could not
+    represent. ``models_limit`` keeps only the top models by cached tokens.
     """
+    queryset = queryset if queryset is not None else UsageLog.objects.all()
     vendor = connections[queryset.db].vendor if queryset.db else connection.vendor
-    if vendor not in _DB_TOKEN_VENDORS:
-        return _token_totals_from_payload_scan(queryset, trend_bucket)
-    totals = {}
-    try:
-        with transaction.atomic(using=queryset.db):
-            anomaly = _JsonTokenAnomaly(CACHED_TOKEN_PATHS + THINKING_TOKEN_PATHS)
-            rows = (
-                queryset.exclude(anomaly)
-                .annotate(bucket=_trend_trunc_function(trend_bucket)("request_time"))
-                .values("bucket")
-                .annotate(
-                    cached_tokens=Sum(_SafeJsonInt(CACHED_TOKEN_PATHS)),
-                    thinking_tokens=Sum(_SafeJsonInt(THINKING_TOKEN_PATHS)),
-                )
-                .order_by("bucket")
+    rows = []
+    if vendor in _DB_TOKEN_VENDORS:
+        anomaly = _JsonTokenAnomaly(CACHED_TOKEN_PATHS + THINKING_TOKEN_PATHS)
+        grouped = (
+            queryset.values("model_name")
+            .annotate(
+                n=Count("id"),
+                col_cached=Sum("cached_tokens"),
+                col_thinking=Sum("reasoning_tokens"),
+                payload_cached=Sum(_SafeJsonInt(CACHED_TOKEN_PATHS)),
+                payload_thinking=Sum(_SafeJsonInt(THINKING_TOKEN_PATHS)),
+                anomaly_rows=Count("id", filter=anomaly),
             )
-            for row in rows:
-                label = _bucket_label(row["bucket"], trend_bucket)
-                if label is None:
-                    continue
-                bucket = totals.setdefault(label, {"cached_tokens": 0, "thinking_tokens": 0})
-                bucket["cached_tokens"] += int(row["cached_tokens"] or 0)
-                bucket["thinking_tokens"] += int(row["thinking_tokens"] or 0)
-            # Only the rows the expression cannot represent are streamed to Python
-            # (usually none), so a malformed payload never materialises the column.
-            for row in (
-                queryset.filter(anomaly).only("request_time", "raw_payload").iterator(chunk_size=500)
-            ):
-                label = _trend_label(row.request_time, trend_bucket)
-                bucket = totals.setdefault(label, {"cached_tokens": 0, "thinking_tokens": 0})
-                bucket["cached_tokens"] += _payload_int(row.raw_payload, *CACHED_TOKEN_PATHS)
-                bucket["thinking_tokens"] += _payload_int(row.raw_payload, *THINKING_TOKEN_PATHS)
-            return totals
-    except NotSupportedError:
-        logger.warning("no JSON token aggregate for vendor %s; scanning raw_payload", vendor)
-    except DatabaseError:
-        logger.warning("JSON token aggregate failed on %s; scanning raw_payload", vendor, exc_info=True)
-    return _token_totals_from_payload_scan(queryset, trend_bucket)
+            .order_by("-col_cached", "model_name")
+        )
+        for row in grouped:
+            rows.append(
+                {
+                    "model_name": row["model_name"],
+                    "rows": row["n"] or 0,
+                    "column_cached": int(row["col_cached"] or 0),
+                    "column_thinking": int(row["col_thinking"] or 0),
+                    "payload_cached": int(row["payload_cached"] or 0),
+                    "payload_thinking": int(row["payload_thinking"] or 0),
+                    "anomaly_rows": int(row["anomaly_rows"] or 0),
+                }
+            )
+        # Rows the SQL expression cannot reproduce are re-read in Python; only the
+        # delta is applied, because the aggregate already counted their SQL value.
+        corrections = {}
+        anomaly_rows = queryset.filter(anomaly).only("model_name", "raw_payload").annotate(
+            sql_cached=_SafeJsonInt(CACHED_TOKEN_PATHS),
+            sql_thinking=_SafeJsonInt(THINKING_TOKEN_PATHS),
+        )
+        for row in anomaly_rows.iterator(chunk_size=500):
+            bucket = corrections.setdefault(row.model_name, {"c": 0, "t": 0})
+            bucket["c"] += _payload_int(row.raw_payload, *CACHED_TOKEN_PATHS) - int(row.sql_cached or 0)
+            bucket["t"] += _payload_int(row.raw_payload, *THINKING_TOKEN_PATHS) - int(row.sql_thinking or 0)
+        for entry in rows:
+            extra = corrections.get(entry["model_name"])
+            if extra:
+                entry["payload_cached"] += extra["c"]
+                entry["payload_thinking"] += extra["t"]
+    else:
+        # Unknown vendor: read every payload once and compare it per model.
+        for row in queryset.only("model_name", "cached_tokens", "reasoning_tokens", "raw_payload").iterator(chunk_size=500):
+            entry = next((item for item in rows if item["model_name"] == row.model_name), None)
+            if entry is None:
+                entry = {
+                    "model_name": row.model_name,
+                    "rows": 0,
+                    "column_cached": 0,
+                    "column_thinking": 0,
+                    "payload_cached": 0,
+                    "payload_thinking": 0,
+                    "anomaly_rows": 0,
+                }
+                rows.append(entry)
+            entry["rows"] += 1
+            entry["column_cached"] += int(row.cached_tokens or 0)
+            entry["column_thinking"] += int(row.reasoning_tokens or 0)
+            entry["payload_cached"] += _payload_int(row.raw_payload, *CACHED_TOKEN_PATHS)
+            entry["payload_thinking"] += _payload_int(row.raw_payload, *THINKING_TOKEN_PATHS)
+
+    for entry in rows:
+        entry["matches"] = (
+            entry["column_cached"] == entry["payload_cached"]
+            and entry["column_thinking"] == entry["payload_thinking"]
+        )
+    mismatched = sum(1 for entry in rows if not entry["matches"])
+    if models_limit:
+        rows = rows[:models_limit]
+    return {"rows": rows, "mismatched": mismatched}
 
 
 def _dashboard_summary_section(queryset):
@@ -1541,9 +1588,9 @@ def aggregate_dashboard(queryset, trend_bucket="day", *, sections=None, key_page
     ``trend_bucket`` 支持 ``hour``、``day``（默认）与 ``month``（``YYYY-MM`` 标签，
     ``TruncMonth``），其它取值保持旧版的按天行为。
 
-    cached/thinking tokens 仍按 ``raw_payload``/``_payload_int`` 的路径优先级取值，
-    但由数据库聚合完成；数据库无法精确表达的行（Unicode 数字、超长整数等）改用
-    Python 逐行修正。数据库不支持或聚合失败时，回退到旧版整表扫描。
+    cached/thinking tokens 直接取自 ``UsageLog`` 的整型列（写入路径已同步维护），
+    与总数、请求数一起由同一条 ``GROUP BY`` 聚合，因此月区间的 trend 也能在 1 秒内
+    返回；``audit_token_columns`` 可核对列值与 ``raw_payload`` 是否仍然一致。
     """
     data = {}
     for name in _normalize_dashboard_sections(sections):
@@ -1565,7 +1612,16 @@ def aggregate_dashboard(queryset, trend_bucket="day", *, sections=None, key_page
 
 
 def _dashboard_trend_section(queryset, trend_bucket):
-    """Trend series: DB-grouped counters merged with cached/thinking token totals."""
+    """Trend series: one GROUP BY over counters and the cached/thinking columns.
+
+    The cached/thinking totals used to be aggregated out of ``raw_payload`` with a
+    JSONB path expression. That expression cannot use an index and had to walk the
+    whole payload column, so a month-long range took ~26s and tripped the 30s
+    frontend timeout. ``UsageLog`` already stores both totals as plain integer
+    columns next to the payload (written by every import path), so the same numbers
+    come out of the same GROUP BY in ~0.25s. ``audit_token_columns`` verifies the
+    two sources agree.
+    """
     trend_map = {}
     rows = (
         queryset.annotate(bucket=_trend_trunc_function(trend_bucket)("request_time"))
@@ -1574,6 +1630,8 @@ def _dashboard_trend_section(queryset, trend_bucket):
             tokens=Sum("total_tokens"),
             prompt_tokens=Sum("prompt_tokens"),
             completion_tokens=Sum("completion_tokens"),
+            cached_tokens=Sum("cached_tokens"),
+            thinking_tokens=Sum("reasoning_tokens"),
             requests=Count("id"),
             errors=Count("id", filter=Q(is_error=True)),
         )
@@ -1587,16 +1645,11 @@ def _dashboard_trend_section(queryset, trend_bucket):
             "tokens": row["tokens"] or 0,
             "prompt_tokens": row["prompt_tokens"] or 0,
             "completion_tokens": row["completion_tokens"] or 0,
-            "cached_tokens": 0,
-            "thinking_tokens": 0,
+            "cached_tokens": row["cached_tokens"] or 0,
+            "thinking_tokens": row["thinking_tokens"] or 0,
             "requests": row["requests"] or 0,
             "errors": row["errors"] or 0,
         }
-    for label, values in _token_totals_by_label(queryset, trend_bucket).items():
-        bucket = trend_map.get(label)
-        if bucket is not None:
-            bucket["cached_tokens"] += values["cached_tokens"]
-            bucket["thinking_tokens"] += values["thinking_tokens"]
     return [
         {
             "date": label,

@@ -375,8 +375,9 @@ class DashboardTopModelMixin:
     """Shared fixtures for the 队员 Token 使用情况 panel (``key_rank``)."""
 
     # aggregate_dashboard runs a fixed set of aggregate queries; the top-model
-    # lookup rides inside the key_rank SELECT as a correlated subquery.
-    DASHBOARD_QUERY_COUNT = 12
+    # lookup rides inside the key_rank SELECT as a correlated subquery. The trend
+    # panel is a single GROUP BY over the token columns, so it costs one query.
+    DASHBOARD_QUERY_COUNT = 8
 
     def visible_user(self, username, display_name=None, lab_group="算法", visible=True):
         user = User.objects.create_user(username=username, password="password")

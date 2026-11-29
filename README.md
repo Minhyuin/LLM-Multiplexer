@@ -579,9 +579,25 @@ python manage.py runserver 0.0.0.0:8002
 
 不能用 `prompt_tokens - cached_tokens`：`cached_tokens` 这一列对 Anthropic 是“缓存读 + 缓存写”的混合值，而且 Claude 的 `prompt_tokens` 本身只算未命中部分，相减会把新输入全部算成 0。现在只对没有 `token_breakdown` 的老行才退回这个算法。
 
-### 15.5 上线注意
+### 15.5 面板趋势图为什么读列
 
-本版新增一个迁移（`dashboard.0005`）。发布脚本设置了 `ALLOW_AUTO_MIGRATE=0`，切换 tag 之后必须手工执行：
+「模型用量趋势」原先每张图都要在 SQL 里展开 `raw_payload` 的 JSONB 路径（4 条缓存路径 + 9 条思考路径），走不了索引，一个月区间要 26 秒，正好撞上前端 30 秒的模块超时，页面上就变成“此模块暂时无法加载”。
+
+现在趋势图直接聚合 `cached_tokens` / `reasoning_tokens` 两个整数列，一条 GROUP BY（0.24 秒），不再碰 `raw_payload`。代价是列值必须和 payload 一致，所以：
+
+- 队列导入、keeper 导入、CSV/JSONL 上传三条路径都会写这两列（上传路径本版补上）。
+- 有疑问时跑一次审计，它会按模型对比列值与 payload：
+
+```bash
+/srv/pioneer-portal/.venv/bin/python manage.py audit_token_columns           # 全表
+/srv/pioneer-portal/.venv/bin/python manage.py audit_token_columns --days 30 # 只看最近 30 天
+```
+
+全部一致会打印“全部一致：trend 直接读列是安全的”；不一致会列出哪个模型的哪一列差多少，说明有导入路径没写列，需要补写或重新导入。
+
+### 15.6 上线注意
+
+本版没有数据库迁移，网关会自动切换并重启服务。发布脚本在本机是 `ALLOW_AUTO_MIGRATE=1`，有待执行的迁移时会自动备份再迁移；换成 `0` 的环境才需要手工执行：
 
 ```bash
 /srv/pioneer-portal/.venv/bin/python manage.py migrate

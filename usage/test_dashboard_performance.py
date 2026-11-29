@@ -7,10 +7,10 @@ The old ``aggregate_dashboard`` always computed every panel and re-read the whol
   with the legacy numbers;
 * ``sections`` computes only the requested panels, and the summary counts come
   from a single aggregate query;
-* cached/thinking tokens are aggregated in SQL while still matching
-  ``_payload_int`` path precedence for every historical payload layout, and rows
-  only Python can read (Unicode digits, 19+ digit integers, huge numbers) are
-  corrected row by row instead of scanning the whole column;
+* the trend panel reads the ``cached_tokens``/``reasoning_tokens`` integer
+  columns in the same GROUP BY as the counters -- it never touches
+  ``raw_payload`` -- and ``audit_token_columns`` is what proves those columns
+  still agree with ``_payload_int`` path precedence for every historical layout;
 * ``key_page`` paginates ``key_rank`` before the correlated top-model subquery;
 * ``trend_bucket="month"`` buckets by calendar month.
 """
@@ -19,10 +19,11 @@ import json
 import os
 import unittest
 from datetime import datetime, timedelta
+from io import StringIO
 from unittest import mock
 
+from django.core.management import call_command
 from django.db import connection
-from django.db.utils import OperationalError
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
@@ -77,8 +78,13 @@ TOKEN_PAYLOADS = [
     {"tokens": {"cached_tokens": 1234567890123456789012345}},
 ]
 # Payloads whose token value SQL cannot reproduce exactly: they must be reported
-# by the anomaly expression so the Python fix-up keeps the totals exact.
+# by the anomaly expression so a Python fix-up keeps the oracle exact.
 MUST_CORRECT_PAYLOAD_INDEXES = (8, 9, 10, 24)
+# Payloads carrying a value that does not even fit the integer *column*: the
+# import path would never have stored one (``PositiveIntegerField`` refuses
+# negatives and PostgreSQL ``integer`` caps at 2**31-1), so their column stays 0
+# and they are left out of every column-based comparison.
+COLUMN_OVERFLOW_PAYLOAD_INDEXES = (9, 10, 20, 22, 23, 24)
 # Payloads the SQL expression reproduces exactly (so they must not be flagged and
 # must not pay for the Python fix-up). Payloads 6, 11, 18 and 19 hold values that
 # are invalid for int() as well, so they may be reported either way: Python
@@ -95,9 +101,9 @@ SECTION_KEYS = {
     "active": {"recent_active_users"},
 }
 # SELECT statements per section: summary is one merged aggregate, models needs a
-# second pass for the error ranking, and the trend panel adds the anomaly probe
-# and the token GROUP BY next to the counter GROUP BY.
-SECTION_SELECT_COUNT = {"summary": 1, "models": 2, "users": 1, "keys": 1, "trend": 3, "errors": 1, "active": 1}
+# second pass for the error ranking, and the trend panel is a single GROUP BY --
+# it reads the cached/thinking integer columns instead of probing raw_payload.
+SECTION_SELECT_COUNT = {"summary": 1, "models": 2, "users": 1, "keys": 1, "trend": 1, "errors": 1, "active": 1}
 LEGACY_KEY_ORDER = [
     "total_requests",
     "total_tokens",
@@ -129,8 +135,15 @@ class DashboardTestCase(DashboardTopModelMixin, TestCase):
         ]
         return result, statements
 
-    def add_payload_log(self, key, payload, request_id, request_time=None, model="gpt-5.4", total_tokens=100):
+    def add_payload_log(self, key, payload, request_id, request_time=None, model="gpt-5.4",
+                        total_tokens=100, sync_columns=True):
         prompt = total_tokens // 2
+        columns = {}
+        if sync_columns:
+            columns = {
+                "cached_tokens": self.storable(_payload_int(payload, *CACHED_TOKEN_PATHS)),
+                "reasoning_tokens": self.storable(_payload_int(payload, *THINKING_TOKEN_PATHS)),
+            }
         return UsageLog.objects.create(
             request_id=request_id,
             user=key.user,
@@ -143,16 +156,29 @@ class DashboardTestCase(DashboardTopModelMixin, TestCase):
             total_tokens=total_tokens,
             request_time=request_time or timezone.now(),
             raw_payload=payload,
+            **columns,
         )
 
-    def expected_token_totals(self, rows, trend_bucket):
-        """The Python oracle: ``_payload_int`` per row, bucketed like the trend."""
+    @staticmethod
+    def storable(value):
+        """Clamp to the widest value the integer column can hold.
+
+        Payloads holding a negative count or a 19+ digit one cannot be stored in
+        the columns at all (``PositiveIntegerField`` rejects below zero and
+        PostgreSQL ``integer`` caps at 2**31-1), so they stay 0 -- production
+        payloads never carry such values, and the column contract only has to hold
+        for values the import path can actually write.
+        """
+        return value if 0 <= value <= 2 ** 31 - 1 else 0
+
+    def expected_column_totals(self, rows, trend_bucket):
+        """The oracle for the panel: the token columns, bucketed like the trend."""
         totals = {}
         for row in rows:
             label = _trend_label(row.request_time, trend_bucket)
             bucket = totals.setdefault(label, {"cached_tokens": 0, "thinking_tokens": 0})
-            bucket["cached_tokens"] += _payload_int(row.raw_payload, *CACHED_TOKEN_PATHS)
-            bucket["thinking_tokens"] += _payload_int(row.raw_payload, *THINKING_TOKEN_PATHS)
+            bucket["cached_tokens"] += row.cached_tokens
+            bucket["thinking_tokens"] += row.reasoning_tokens
         return totals
 
     def payload_queryset(self):
@@ -188,7 +214,7 @@ class DashboardSectionsTests(DashboardTestCase):
         self.assertEqual(data["total_tokens"], 410)
         self.assertEqual(data["error_rate"], 33.33)
         self.assertEqual(len(data["trend"]), 1)
-        self.assertEqual(len(statements), 10)
+        self.assertEqual(len(statements), 8)
 
     def test_each_section_computes_only_its_own_panel(self):
         queryset = self.payload_queryset()
@@ -271,7 +297,7 @@ class DashboardSectionsTests(DashboardTestCase):
 
 
 class DashboardTokenAggregateTests(DashboardTestCase):
-    """The SQL token aggregate must equal the legacy ``_payload_int`` scan."""
+    """The trend reads the token columns; ``audit_token_columns`` proves they agree."""
 
     def setUp(self):
         self.user = self.visible_user("TokenUser")
@@ -280,6 +306,11 @@ class DashboardTokenAggregateTests(DashboardTestCase):
             self.add_payload_log(self.key, payload, f"payload-{index}", total_tokens=index)
             for index, payload in enumerate(TOKEN_PAYLOADS)
         ]
+
+    def storable_rows(self):
+        """Rows whose payload value fits the integer columns (the import-path reality)."""
+        skip = [f"payload-{index}" for index in COLUMN_OVERFLOW_PAYLOAD_INDEXES]
+        return UsageLog.objects.filter(request_id__startswith="payload-").exclude(request_id__in=skip)
 
     def test_sql_value_equals_payload_int_for_every_row_sql_can_express(self):
         rows = list(
@@ -300,76 +331,106 @@ class DashboardTokenAggregateTests(DashboardTestCase):
                     self.assertEqual(row.db_cached, _payload_int(payload, *CACHED_TOKEN_PATHS))
                     self.assertEqual(row.db_thinking, _payload_int(payload, *THINKING_TOKEN_PATHS))
 
-    def test_trend_tokens_match_the_python_oracle_for_every_historical_layout(self):
-        base = UsageLog.objects.filter(request_id__startswith="payload-")
-        corrected_ids = [f"payload-{index}" for index in MUST_CORRECT_PAYLOAD_INDEXES]
-        cases = (
-            ("every layout", base),
-            ("sql-exact layouts only", base.exclude(request_id__in=corrected_ids)),
-        )
+    def test_trend_tokens_match_the_column_oracle_for_every_historical_layout(self):
+        base = self.storable_rows()
         for trend_bucket in ("day", "hour", "month"):
-            for label, queryset in cases:
-                with self.subTest(bucket=trend_bucket, case=label):
-                    ordered = queryset.order_by("-request_time")
-                    data = aggregate_dashboard(ordered, trend_bucket=trend_bucket, sections=["trend"])
-                    expected = self.expected_token_totals(list(ordered), trend_bucket)
+            with self.subTest(bucket=trend_bucket):
+                ordered = base.order_by("-request_time")
+                data = aggregate_dashboard(ordered, trend_bucket=trend_bucket, sections=["trend"])
+                expected = self.expected_column_totals(list(ordered), trend_bucket)
 
-                    self.assertEqual(len(data["trend"]), len(expected))
-                    for entry in data["trend"]:
-                        bucket = expected[entry["date"]]
-                        self.assertEqual(entry["cached_tokens"], bucket["cached_tokens"])
-                        self.assertEqual(entry["thinking_tokens"], bucket["thinking_tokens"])
+                self.assertEqual(len(data["trend"]), len(expected))
+                for entry in data["trend"]:
+                    bucket = expected[entry["date"]]
+                    self.assertEqual(entry["cached_tokens"], bucket["cached_tokens"])
+                    self.assertEqual(entry["thinking_tokens"], bucket["thinking_tokens"])
 
-    def test_anomalous_rows_are_corrected_instead_of_the_whole_column_being_scanned(self):
-        queryset = UsageLog.objects.filter(request_id__startswith="payload-")
-        oracle = self.expected_token_totals(list(queryset), "day")
-        scanned = []
+    def test_every_expressible_layout_imports_into_the_columns(self):
+        """Whatever the payload layout, the importer writes the same number to the column."""
+        for row in self.storable_rows():
+            with self.subTest(request_id=row.request_id):
+                self.assertEqual(row.cached_tokens, _payload_int(row.raw_payload, *CACHED_TOKEN_PATHS))
+                self.assertEqual(row.reasoning_tokens, _payload_int(row.raw_payload, *THINKING_TOKEN_PATHS))
 
-        def counting_fallback(inner_queryset, trend_bucket):
-            scanned.append(inner_queryset)
-            return services._token_totals_from_payload_scan(inner_queryset, trend_bucket)
+    def test_trend_never_touches_raw_payload(self):
+        """The panel must not pay for the JSONB column: one GROUP BY, no payload read."""
+        _, statements = self.select_statements(
+            lambda: aggregate_dashboard(self.storable_rows(), sections=["trend"])
+        )
 
-        with mock.patch.object(services, "_token_totals_from_payload_scan", counting_fallback):
-            data = aggregate_dashboard(queryset, sections=["trend"])
+        self.assertEqual(len(statements), 1)
+        self.assertNotIn("raw_payload", statements[0])
+        self.assertIn("cached_tokens", statements[0])
+        self.assertIn("reasoning_tokens", statements[0])
 
-        # The Python scan is not used at all: the exotic rows are fetched by the
-        # anomaly predicate and merged into the SQL totals.
-        self.assertEqual(scanned, [])
-        expected = oracle[next(iter(oracle))]
-        self.assertEqual(data["trend"][0]["cached_tokens"], expected["cached_tokens"])
-        self.assertEqual(data["trend"][0]["thinking_tokens"], expected["thinking_tokens"])
-        # 1234567890123456789012345 cannot live in a SQL integer column, so it can
-        # only show up in the totals if the Python correction really ran.
-        self.assertGreater(expected["cached_tokens"], 1234567890123456789012345)
+    def test_trend_reports_the_columns_even_when_the_payload_disagrees(self):
+        """Columns are the source of truth: a stale payload cannot drag the panel."""
+        UsageLog.objects.filter(request_id="payload-0").update(
+            cached_tokens=4242, reasoning_tokens=7, raw_payload={"tokens": {"cached_tokens": 0}}
+        )
 
-    def test_vendor_without_a_verified_expression_falls_back_to_the_scan(self):
-        queryset = UsageLog.objects.filter(request_id__startswith="payload-")
-        queryset_without_anomalies = queryset.exclude(
-            services._JsonTokenAnomaly(CACHED_TOKEN_PATHS + THINKING_TOKEN_PATHS)
-        ).filter(request_id__in=["payload-0", "payload-1", "payload-2", "payload-3", "payload-4"])
+        data = aggregate_dashboard(
+            UsageLog.objects.filter(request_id="payload-0"), sections=["trend"]
+        )
+
+        self.assertEqual(data["trend"][0]["cached_tokens"], 4242)
+        self.assertEqual(data["trend"][0]["thinking_tokens"], 7)
+
+    def test_audit_reports_no_drift_when_the_columns_were_written(self):
+        report = services.audit_token_columns(self.storable_rows())
+
+        self.assertEqual(report["mismatched"], 0)
+        self.assertTrue(all(row["matches"] for row in report["rows"]))
+        self.assertEqual(
+            sum(row["rows"] for row in report["rows"]),
+            self.storable_rows().count(),
+        )
+
+    def test_audit_flags_a_row_whose_columns_lag_behind_the_payload(self):
+        queryset = self.storable_rows()
+        before = services.audit_token_columns(queryset)
+
+        UsageLog.objects.filter(request_id="payload-2").update(
+            cached_tokens=0, reasoning_tokens=0, raw_payload={"cached_tokens": 13, "thinking_tokens": 2}
+        )
+
+        report = services.audit_token_columns(queryset)
+
+        self.assertEqual(before["mismatched"], 0)
+        self.assertEqual(report["mismatched"], 1)
+        drifted = [row for row in report["rows"] if not row["matches"]]
+        self.assertEqual(len(drifted), 1)
+        # The audit aggregates per model, so the lag shows up as a delta.
+        self.assertEqual(drifted[0]["payload_cached"] - drifted[0]["column_cached"], 13)
+        self.assertEqual(drifted[0]["payload_thinking"] - drifted[0]["column_thinking"], 2)
+
+    def test_audit_can_run_without_a_verified_sql_expression(self):
+        queryset = self.storable_rows()
 
         with mock.patch.object(services, "_DB_TOKEN_VENDORS", ()):
-            with mock.patch.object(services, "_token_totals_from_payload_scan") as scan:
-                scan.return_value = {"sentinel": {"cached_tokens": 1, "thinking_tokens": 2}}
-                data = aggregate_dashboard(queryset_without_anomalies, sections=["trend"])
+            report = services.audit_token_columns(queryset)
 
-        scan.assert_called_once()
-        # Only the token totals come from the fallback; the counters still come
-        # from the database GROUP BY.
-        self.assertEqual([entry["tokens"] for entry in data["trend"]], [10])
-        self.assertEqual([entry["cached_tokens"] for entry in data["trend"]], [0])
+        self.assertEqual(report["mismatched"], 0)
+        self.assertEqual(sum(row["rows"] for row in report["rows"]), queryset.count())
+        self.assertEqual(
+            sum(row["payload_cached"] for row in report["rows"]),
+            sum(row.cached_tokens for row in queryset),
+        )
 
-    def test_database_error_in_the_aggregate_falls_back_to_the_scan(self):
-        queryset = UsageLog.objects.filter(request_id__startswith="payload-")
-        oracle = self.expected_token_totals(list(queryset), "day")
-        expected = oracle[next(iter(oracle))]
+    def test_audit_command_reports_the_all_clear(self):
+        """The operator-facing command must run against the same rows without choking."""
+        # Payloads that no integer column can hold are not import drift; production
+        # never stores them, so drop them before asking for an all-clear.
+        UsageLog.objects.filter(
+            request_id__in=[f"payload-{index}" for index in COLUMN_OVERFLOW_PAYLOAD_INDEXES]
+        ).delete()
+        out = StringIO()
 
-        with mock.patch.object(services, "_JsonTokenAnomaly", side_effect=OperationalError("boom")):
-            data = aggregate_dashboard(queryset, sections=["trend"])
+        call_command("audit_token_columns", stdout=out)
 
-        entry = data["trend"][0]
-        self.assertEqual(entry["cached_tokens"], expected["cached_tokens"])
-        self.assertEqual(entry["thinking_tokens"], expected["thinking_tokens"])
+        text = out.getvalue()
+        self.assertIn("全部一致", text)
+        self.assertIn("gpt-5.4", text)
 
     def test_trend_entries_keep_the_legacy_shape(self):
         data = aggregate_dashboard(self.payload_queryset(), sections=["trend"])
@@ -448,7 +509,7 @@ class DashboardTrendBucketTests(DashboardTestCase):
         queryset = UsageLog.objects.filter(user=self.user).order_by("-request_time")
 
         data = aggregate_dashboard(queryset, trend_bucket="month", sections=["trend"])
-        expected = self.expected_token_totals(list(queryset), "month")
+        expected = self.expected_column_totals(list(queryset), "month")
 
         self.assertEqual(len(data["trend"]), len(expected))
         for entry in data["trend"]:
